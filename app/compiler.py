@@ -17,14 +17,42 @@ import httpx
 
 from .features import FEATURES, BUILTINS
 
-PROVIDER = os.getenv("LLM_PROVIDER", "gemini").lower()
-API_KEY = os.getenv("LLM_API_KEY", "")
 DEFAULT_MODELS = {
     "gemini": "gemini-flash-latest",
     "anthropic": "claude-haiku-5-5",
     "openai": "gpt-4.1-mini",
 }
-MODEL = os.getenv("LLM_MODEL", DEFAULT_MODELS.get(PROVIDER, ""))
+# OpenAI-compatible free-tier providers
+COMPAT = {
+    "groq": ("https://api.groq.com/openai/v1/chat/completions", "GROQ_API_KEY"),
+    "openrouter": ("https://openrouter.ai/api/v1/chat/completions", "OPENROUTER_API_KEY"),
+    "cerebras": ("https://api.cerebras.ai/v1/chat/completions", "CEREBRAS_API_KEY"),
+    "mistral": ("https://api.mistral.ai/v1/chat/completions", "MISTRAL_API_KEY"),
+}
+KEYS = {
+    "gemini": os.getenv("GEMINI_API_KEY") or os.getenv("LLM_API_KEY", ""),
+    "anthropic": os.getenv("ANTHROPIC_API_KEY") or os.getenv("LLM_API_KEY", ""),
+    "openai": os.getenv("OPENAI_API_KEY") or os.getenv("LLM_API_KEY", ""),
+}
+# LLM_CHAIN="gemini:gemini-2.5-flash,gemini:gemini-2.5-flash-lite,anthropic:claude-haiku-5-5"
+# Each attempt uses the next entry, so a 503/429 on one model falls over to the next.
+if os.getenv("LLM_CHAIN"):
+    CHAIN = [tuple(x.strip().strip("\"' ").replace('"', "").split(":", 1))
+             for x in os.getenv("LLM_CHAIN").strip("\"' ").split(",") if x.strip().strip("\"' ")]
+else:
+    _p = os.getenv("LLM_PROVIDER", "gemini").lower()
+    CHAIN = [(_p, os.getenv("LLM_MODEL", DEFAULT_MODELS.get(_p, "")))]
+CHAIN = [(p.lower(), m) for p, m in CHAIN]
+# An entry may name its own key variable: "gemini:gemini-2.5-flash@GEMINI_KEY_2"
+
+
+def _key_for(provider, model):
+    if "@" in model:
+        model, var = model.split("@", 1)
+        return model, os.getenv(var, "")
+    if provider in COMPAT:
+        return model, os.getenv(COMPAT[provider][1], "")
+    return model, KEYS.get(provider, "")
 
 OPS = {"eq", "neq", "gt", "gte", "lt", "lte", "in", "not_in", "contains_any", "is_missing"}
 DECISIONS = {"APPROVE", "HOLD", "DECLINE"}
@@ -210,90 +238,144 @@ def _extract_json(s):
     return json.loads(s[i:j + 1])
 
 
-async def _call_llm(text, timeout):
+def _check(r):
+    if r.status_code >= 400:
+        raise CompileError(f"HTTP {r.status_code}: {r.text[:300]}")
+
+
+BATCH_NOTE = (
+    "\n\nYou will receive SEVERAL rules as a JSON array of {\"id\", \"text\"}. Translate each one "
+    "independently with the rules above. Output ONLY {\"rules\": [{\"id\": <id>, \"when\": ..., "
+    "\"decision\": ..., \"reason\": ..., \"freeze\": ..., \"stop\": ...}, ...]} with one entry per input rule."
+)
+
+
+async def _call_llm(provider, model, user, timeout):
     global _client
     if _client is None:
         _client = httpx.AsyncClient()
-    user = f"Text: {json.dumps(text, ensure_ascii=False)}\nOutput:"
-    if PROVIDER == "gemini":
+    system = SYSTEM_PROMPT + BATCH_NOTE
+    model, key = _key_for(provider, model)
+    if provider in COMPAT:
         r = await _client.post(
-            f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent",
-            headers={"x-goog-api-key": API_KEY},
-            json={"systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
-                  "contents": [{"role": "user", "parts": [{"text": user}]}],
-                  "generationConfig": {"temperature": 0, "responseMimeType": "application/json"}},
-            timeout=timeout)
-        r.raise_for_status()
-        parts = r.json()["candidates"][0]["content"]["parts"]
-        out = "".join(p.get("text", "") for p in parts)
-    elif PROVIDER == "anthropic":
-        r = await _client.post(
-            "https://api.anthropic.com/v1/messages",
-            headers={"x-api-key": API_KEY, "anthropic-version": "2023-06-01"},
-            json={"model": MODEL, "max_tokens": 1500, "temperature": 0, "system": SYSTEM_PROMPT,
-                  "messages": [{"role": "user", "content": user}]},
-            timeout=timeout)
-        r.raise_for_status()
-        out = "".join(b.get("text", "") for b in r.json()["content"])
-    elif PROVIDER == "openai":
-        r = await _client.post(
-            "https://api.openai.com/v1/chat/completions",
-            headers={"Authorization": f"Bearer {API_KEY}"},
-            json={"model": MODEL, "temperature": 0, "response_format": {"type": "json_object"},
-                  "messages": [{"role": "system", "content": SYSTEM_PROMPT},
+            COMPAT[provider][0],
+            headers={"Authorization": f"Bearer {key}"},
+            json={"model": model, "temperature": 0, "response_format": {"type": "json_object"},
+                  "messages": [{"role": "system", "content": system},
                                {"role": "user", "content": user}]},
             timeout=timeout)
-        r.raise_for_status()
+        _check(r)
+        return _extract_json(r.json()["choices"][0]["message"]["content"])
+    if provider == "gemini":
+        r = await _client.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+            headers={"x-goog-api-key": key},
+            json={"systemInstruction": {"parts": [{"text": system}]},
+                  "contents": [{"role": "user", "parts": [{"text": user}]}],
+                  "generationConfig": _gemini_gen_config(model)},
+            timeout=timeout)
+        _check(r)
+        parts = r.json()["candidates"][0]["content"]["parts"]
+        out = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+    elif provider == "anthropic":
+        r = await _client.post(
+            "https://api.anthropic.com/v1/messages",
+            headers={"x-api-key": key, "anthropic-version": "2023-06-01"},
+            json={"model": model, "max_tokens": 6000, "temperature": 0, "system": system,
+                  "messages": [{"role": "user", "content": user}]},
+            timeout=timeout)
+        _check(r)
+        out = "".join(b.get("text", "") for b in r.json()["content"] if b.get("type") == "text")
+    elif provider == "openai":
+        r = await _client.post(
+            "https://api.openai.com/v1/chat/completions",
+            headers={"Authorization": f"Bearer {key}"},
+            json={"model": model, "temperature": 0, "response_format": {"type": "json_object"},
+                  "messages": [{"role": "system", "content": system},
+                               {"role": "user", "content": user}]},
+            timeout=timeout)
+        _check(r)
         out = r.json()["choices"][0]["message"]["content"]
     else:
-        raise CompileError("unknown provider")
+        raise CompileError(f"unknown provider {provider}")
     return _extract_json(out)
 
 
-async def compile_text(text, deadline):
-    key = _norm(text)
-    if key in _cache:
-        return _cache[key]
-    if key in _fixture:
-        _cache[key] = _sanitize(json.loads(json.dumps(_fixture[key])))
-        return _cache[key]
-    if key in _inflight:
-        return await asyncio.shield(_inflight[key])
-    fut = asyncio.get_running_loop().create_future()
-    _inflight[key] = fut
-    try:
-        last_err = None
-        for attempt in range(3):
-            remaining = deadline - time.monotonic()
-            if remaining < 0.5:
-                break
-            try:
-                res = _sanitize(await _call_llm(text, timeout=remaining))
-                _cache[key] = res
-                fut.set_result(res)
-                return res
-            except Exception as e:  # network, quota, bad JSON -> retry while time remains
-                last_err = e
-                print(f"[compile] attempt {attempt + 1} failed: {e!r}", flush=True)
-        err = CompileError(f"failed: {last_err!r}")
-        fut.set_exception(err)
-        fut.exception()  # mark retrieved
-        raise err
-    finally:
-        _inflight.pop(key, None)
+def _gemini_gen_config(model):
+    cfg = {"temperature": 0, "responseMimeType": "application/json"}
+    if "2.5-flash" in model:  # turn off "thinking" so the reply comes back in time
+        cfg["thinkingConfig"] = {"thinkingBudget": 0}
+    return cfg
 
 
-async def compile_ruleset(rs, budget_s=6.5):
+_attempt_counter = 0
+
+
+async def _compile_batch(items, deadline):
+    """items: list of (id, text) not in cache. Fills _cache. One LLM call per attempt for all of them."""
+    global _attempt_counter
+    todo = list(items)
+    last_err = None
+    for attempt in range(4):
+        if not todo:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining < 0.5:
+            break
+        provider, model = CHAIN[_attempt_counter % len(CHAIN)]
+        _attempt_counter += 1
+        user = json.dumps([{"id": i, "text": t} for i, t in todo], ensure_ascii=False)
+        try:
+            out = await _call_llm(provider, model, user, timeout=remaining)
+            got = out.get("rules") if isinstance(out, dict) else out
+            if isinstance(out, dict) and got is None and len(todo) == 1:
+                got = [dict(out, id=todo[0][0])]
+            by_id = {str(x.get("id")): x for x in (got or []) if isinstance(x, dict)}
+            left = []
+            for i, t in todo:
+                try:
+                    _cache[_norm(t)] = _sanitize(by_id[str(i)])
+                except Exception as e:
+                    last_err = e
+                    left.append((i, t))
+            todo = left
+        except Exception as e:
+            last_err = e
+            print(f"[compile] attempt {attempt + 1} via {provider}:{model} failed: {e!r}", flush=True)
+            if "HTTP 5" in str(e) or "HTTP 429" in str(e):
+                await asyncio.sleep(min(0.3, max(0, deadline - time.monotonic() - 0.5)))
+    if todo:
+        raise CompileError(f"failed for {[i for i, _ in todo]}: {last_err!r}")
+
+
+async def compile_ruleset(rs, budget_s=6.8):
     """Returns {"default": ..., "rules": [compiled...]} or raises CompileError."""
     deadline = time.monotonic() + budget_s
     enabled = [r for r in rs.get("rules", []) if r.get("enabled", True)]
-    results = await asyncio.gather(*(compile_text(r["text"], deadline) for r in enabled),
-                                   return_exceptions=True)
+    for r in enabled:
+        k = _norm(r["text"])
+        if k not in _cache and k in _fixture:
+            _cache[k] = _sanitize(json.loads(json.dumps(_fixture[k])))
+    todo, seen = [], set()
+    for r in enabled:
+        k = _norm(r["text"])
+        if k not in _cache and k not in seen:
+            seen.add(k)
+            todo.append((r["id"], r["text"]))
+    if todo:
+        # share in-flight work between nights compiling the same texts
+        key = tuple(sorted(_norm(t) for _, t in todo))
+        fut = _inflight.get(key)
+        if fut is None:
+            fut = asyncio.ensure_future(_compile_batch(todo, deadline))
+            _inflight[key] = fut
+            fut.add_done_callback(lambda f, k=key: _inflight.pop(k, None))
+        await asyncio.shield(fut)
     rules = []
-    for r, res in zip(enabled, results):
-        if isinstance(res, Exception):
-            raise CompileError(str(res))
+    for r in enabled:
+        res = _cache[_norm(r["text"])]
         rules.append({"id": r["id"], "priority": r["priority"], "enabled": True,
-                      "when": res["when"], "then": dict(res["then"]), "stop": res["stop"]})
+                      "when": json.loads(json.dumps(res["when"])), "then": dict(res["then"]),
+                      "stop": res["stop"]})
     return {"version": rs.get("version"), "default": rs.get("default") or
             {"decision": "APPROVE", "reason": "NONE"}, "rules": rules}

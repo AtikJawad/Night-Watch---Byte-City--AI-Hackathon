@@ -28,10 +28,10 @@ Test: `python tests/replay.py tests/Night_Watch_Night_0.json http://localhost:80
 (offline: set `RULES_FIXTURE=tests/fixture_p03.json` to skip the LLM for Night 0 texts).
 
 ## Tech stack
-Python, FastAPI, uvicorn, httpx. State in memory (single worker). Hosted on <HOST>.
+Python, FastAPI, uvicorn, httpx. State in memory (single worker). Hosted on Railway.
 
 ## AI tools used
-- Rule compilation at runtime: <MODEL / PROVIDER>.
+- Rule compilation at runtime: Google Gemini (gemini-3.5-flash-lite) via the Gemini API
 - AI coding assistant: Claude (Anthropic) helped write and test the code.
 
 ## Credits
